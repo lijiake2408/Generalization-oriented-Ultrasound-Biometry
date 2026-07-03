@@ -34,6 +34,94 @@ class HeatmapHead(nn.Module):
         return x
 
 
+class FPN(nn.Module):
+    """Feature Pyramid Network (FPN) neck for multi-scale feature enrichment.
+
+    Takes the single-scale feature map from DINOv2 backbone and builds a
+    multi-scale feature pyramid via bottom-up downsampling and top-down
+    fusion, producing enriched features for keypoint heatmap prediction.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int = 256):
+        super().__init__()
+        self.out_channels = out_channels
+
+        # 1×1 conv to reduce backbone channels
+        self.reduce = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+
+        # Bottom-up pyramid levels
+        self.conv1 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.conv3 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        self.bn3 = nn.BatchNorm2d(out_channels)
+
+        # Lateral connections for top-down pathway
+        self.lateral2 = nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False)
+        self.lateral1 = nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False)
+
+        # Final output smoothing
+        self.smooth = nn.Sequential(
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, H, W] from backbone
+        x = self.reduce(x)  # [B, out_channels, H, W]
+
+        # Bottom-up: build 3-level pyramid
+        c1 = F.relu(self.bn1(self.conv1(x)))                              # stride 1  (finest)
+        c2 = F.relu(self.bn2(self.conv2(F.max_pool2d(c1, 2))))            # stride 2
+        c3 = F.relu(self.bn3(self.conv3(F.max_pool2d(c2, 2))))            # stride 4  (coarsest)
+
+        # Top-down pathway with lateral connections
+        m3 = c3
+        m2 = self.lateral2(c2) + F.interpolate(m3, size=c2.shape[-2:], mode="bilinear", align_corners=False)
+        m1 = self.lateral1(c1) + F.interpolate(m2, size=c1.shape[-2:], mode="bilinear", align_corners=False)
+
+        # Fuse all pyramid levels at finest resolution
+        out = m1 + F.interpolate(m2, size=m1.shape[-2:], mode="bilinear", align_corners=False) \
+                  + F.interpolate(m3, size=m1.shape[-2:], mode="bilinear", align_corners=False)
+
+        return self.smooth(out)
+
+
+class MLPRegressionHead(nn.Module):
+    """Simple MLP regression head that directly predicts keypoint coordinates.
+    
+    Takes DINOv2 feature map [B, C, H, W], applies adaptive average pooling,
+    flattens, and predicts normalized coordinates [0, 1] via MLP.
+    """
+
+    def __init__(self, in_channels: int, num_points: int, hidden_dim: int = 512):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)  # Global average pooling
+        self.mlp = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(in_channels, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.2),
+            nn.Linear(hidden_dim // 2, num_points * 2),  # Output: [x1, y1, x2, y2, ...]
+            nn.Sigmoid(),  # Normalize to [0, 1] for normalized coordinates
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: Feature map [B, C, H, W]
+        Returns:
+            Normalized coordinates [B, num_points*2] in range [0, 1]
+        """
+        x = self.pool(x)  # [B, C, 1, 1]
+        return self.mlp(x)
+
+
 class DINOv2Backbone(nn.Module):
     """Returns the last patch feature map as a 2D tensor [B, C, H, W]."""
 
@@ -74,7 +162,7 @@ class DINOv2Backbone(nn.Module):
 
 
 class MultiTaskModelFactory(nn.Module):
-    """Keypoint heatmap model using a shared DINOv2 encoder and task-specific heads."""
+    """Keypoint heatmap model with FPN neck using a shared DINOv2 encoder and task-specific heads."""
 
     def __init__(
         self,
@@ -82,13 +170,25 @@ class MultiTaskModelFactory(nn.Module):
         encoder_weights: str,
         task_configs: List[Dict],
         heatmap_size=(64, 64),
+        use_fpn: bool = False,
     ):
         super().__init__()
 
         self.heatmap_size = heatmap_size
+        self.use_fpn = use_fpn
 
         print(f"Initializing DINOv2 encoder: {encoder_name}")
         self.encoder = DINOv2Backbone(model_name=encoder_name, pretrained=(encoder_weights is not None))
+
+        # FPN neck (optional)
+        self.fpn = None
+        head_channels = self.encoder.out_channels
+        if use_fpn:
+            self.fpn = FPN(in_channels=self.encoder.out_channels, out_channels=256)
+            head_channels = self.fpn.out_channels
+            print("FPN neck: ENABLED")
+        else:
+            print("FPN neck: DISABLED")
 
         self.heads = nn.ModuleDict()
         print(f"Creating keypoint heads for {len(task_configs)} tasks...")
@@ -100,14 +200,24 @@ class MultiTaskModelFactory(nn.Module):
                 continue
 
             num_points = int(config["num_classes"])
-            self.heads[task_id] = HeatmapHead(in_channels=self.encoder.out_channels, num_points=num_points)
+            self.heads[task_id] = HeatmapHead(in_channels=head_channels, num_points=num_points)
 
         if not self.heads:
             raise ValueError("No keypoint heads were created. Check task_configs with task_name == 'Regression'.")
 
-    def forward(self, x: torch.Tensor, task_id: str) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, task_id: str, return_prior: bool = False) -> torch.Tensor:
         if task_id not in self.heads:
             raise ValueError(f"Task ID '{task_id}' not found in keypoint heads.")
 
         features = self.encoder(x)
-        return self.heads[task_id](features, out_size=self.heatmap_size)
+
+        # Apply FPN neck if enabled
+        if self.fpn is not None:
+            features = self.fpn(features)
+
+        pred_logits = self.heads[task_id](features, out_size=self.heatmap_size)
+
+        if return_prior:
+            pred_heatmaps = torch.sigmoid(pred_logits)
+            return pred_logits, pred_heatmaps
+        return pred_logits
