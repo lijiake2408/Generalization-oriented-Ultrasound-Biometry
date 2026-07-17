@@ -321,26 +321,23 @@ An official baseline model will be provided by the organizers. Submitted methods
 BATCH_SIZE = 4  # Change from 4 to 2
 ```
 
-### Q3: Can I use semi-supervised learning?
 
-**A**: Yes! The training set contains 5,000 unlabeled images specifically designed to support semi-supervised learning strategies. This reflects real-world clinical conditions where expert annotation is limited.
-
-### Q4: How to handle different imaging views?
+### Q3: How to handle different imaging views?
 
 **A**: Each image is associated with a predefined landmark template specifying which landmarks are applicable. Not all clinical parameters apply to every image.
 
-### Q5: Can I use my own pre-trained model?
+### Q4: Can I use my own pre-trained model?
 
 **A**: Yes! Model weight files are included in the Docker image. You can use foundation models or pre-trained weights.
 
-### Q6: How to verify if output format is correct?
+### Q5: How to verify if output format is correct?
 
 **A**: 
 1. Run Docker on validation set
 2. Upload output to CodaLab platform
 3. Platform will automatically validate format and return evaluation results
 
-### Q7: What is the clinical significance of the metrics?
+### Q6: What is the clinical significance of the metrics?
 
 **A**: 
 - MRE < 5mm is generally considered clinically acceptable for most ultrasound measurements
