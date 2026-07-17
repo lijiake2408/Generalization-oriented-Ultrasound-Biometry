@@ -213,15 +213,6 @@ MRE = (1/K) * Σ ||p_k - g_k||_2
 ```
 where `p_k` is the predicted landmark and `g_k` is the ground truth landmark.
 
-### Ranking Method
-
-- Final rankings use a ChallengeR-style rank-then-aggregate framework
-- Domain-balanced weighting across four data domains
-- Both overall and domain-stratified leaderboards are reported
-- Tie-breaking: priority given to method with lower normalized parameter error
-
----
-
 
 ---
 
